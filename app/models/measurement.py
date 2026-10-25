@@ -9,7 +9,7 @@ class Measurement(Base):
     aquarium_id = Column(Integer, ForeignKey("aquariums.id", ondelete="CASCADE"), nullable=False)
     parameter_id = Column(Integer, ForeignKey("parameters.id", ondelete="CASCADE"), nullable=False)
     date = Column(Date, nullable=False)
-    value = Column(Numeric(10, 2), nullable=False)
+    value = Column(Numeric(12, 4), nullable=False)
     
     aquarium = relationship("Aquarium", back_populates="measurements")
     parameter = relationship("Parameter")

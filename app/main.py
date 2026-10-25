@@ -76,6 +76,19 @@ async def startup():
             # Coordinate schema creation and seeding between cold starts.
             await connection.execute(text("SELECT pg_advisory_xact_lock(4286026711472341)"))
         await connection.run_sync(Base.metadata.create_all)
+        if connection.dialect.name == "postgresql":
+            # create_all does not upgrade the column in existing deployments.
+            legacy_precision = await connection.scalar(text("""
+                SELECT format_type(atttypid, atttypmod) = 'numeric(10,2)'
+                FROM pg_attribute
+                WHERE attrelid = 'measurements'::regclass
+                  AND attname = 'value' AND atttypid = 'numeric'::regtype
+                  AND NOT attisdropped
+            """))
+            if legacy_precision:
+                await connection.execute(text(
+                    "ALTER TABLE measurements ALTER COLUMN value TYPE numeric(12, 4)"
+                ))
         async with AsyncSession(bind=connection) as db:
             await init_parameters(db)
     logger.info("Application startup completed")

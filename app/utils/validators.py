@@ -22,7 +22,7 @@ def validate_measurement_value(value: float, param_name: str) -> tuple[bool, str
         return False, "Значение должно быть числом"
     if not math.isfinite(value):
         return False, "Значение должно быть конечным числом"
-    # Numeric(10, 2) can store at most eight integer digits.
+    # Keep the existing maximum even though the column has more decimal places.
     if value > 99999999.99:
         return False, "Значение превышает допустимую точность хранения"
     if value < 0:
