@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import select
 
 from app.models.measurement import Measurement
-from app.models.aquarium import AquariumParameter
+from app.models.aquarium import AquariumParameter, Parameter
 
 
 @pytest.fixture
@@ -130,6 +130,27 @@ async def test_unselected_parameter_is_rejected(owner_client, populated_tank, te
         data={"date_str": "2026-01-02", "values": '{"ph":7}'},
     )
     assert response.status_code == 400
+
+
+async def test_salinity_preserves_specific_gravity(owner_client, populated_tank, db_session):
+    salinity = Parameter(name="salinity", display_name="Солёность", unit="SG")
+    db_session.add(salinity)
+    await db_session.flush()
+    db_session.add(AquariumParameter(aquarium_id=populated_tank.id, parameter_id=salinity.id))
+    await db_session.commit()
+
+    url = f"/api/aquariums/{populated_tank.id}"
+    saved = await owner_client.post(
+        f"{url}/measurements",
+        data={"date_str": "2026-01-02", "values": '{"salinity":1.025}'},
+    )
+    assert saved.status_code == 200, saved.text
+    history = await owner_client.get(f"{url}/measurements_pivot?parameters=salinity")
+    assert history.status_code == 200
+    assert history.json()["data"] == [{"date": "2026-01-02", "salinity": 1.025}]
+    export = await owner_client.get(f"{url}/export")
+    assert export.status_code == 200
+    assert "1.025,SG" in export.text
 
 
 @pytest.mark.parametrize("day", ["2026-01-01", "2026-01-02"])
