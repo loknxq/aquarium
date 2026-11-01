@@ -1,0 +1,19 @@
+  build-and-push:
+    needs: test # Запускается только если тесты прошли
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' # Только для основной ветки
+
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Build Docker image
+      run: docker build -t aquarium-monitor:${{ github.sha }} .
+    
+    # Пример логина в GitHub Container Registry (если нужно)
+    - name: Log in to GHCR
+      run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+    
+    - name: Push to GHCR
+      run: |
+        docker tag aquarium-monitor:${{ github.sha }} ghcr.io/${{ github.repository }}/aquarium-monitor:latest
+        docker push ghcr.io/${{ github.repository }}/aquarium-monitor:latest
