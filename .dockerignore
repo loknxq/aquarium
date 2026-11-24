@@ -16,3 +16,4 @@ artifacts/
 reports/
 *.zip
 *.docx
+.kr4-work/
