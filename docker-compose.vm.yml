@@ -1,0 +1,52 @@
+services:
+  web:
+    environment:
+      SESSION_HTTPS_ONLY: "true"
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --no-server-header
+      - --proxy-headers
+      - --forwarded-allow-ips
+      - 172.30.42.2
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      web:
+        condition: service_healthy
+    environment:
+      AQUARIUM_DOMAIN: "${AQUARIUM_DOMAIN:?Set the public DNS hostname}"
+      ACME_EMAIL: "${ACME_EMAIL:?Set the ACME contact email}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      default:
+        ipv4_address: 172.30.42.2
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.42.0/24
+          # Keep dynamic addresses away from Caddy's trusted static address.
+          ip_range: 172.30.42.128/25
+
+volumes:
+  caddy_data:
+  caddy_config:

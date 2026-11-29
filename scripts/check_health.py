@@ -27,7 +27,12 @@ def main() -> int:
     try:
         with urlopen(args.url, timeout=args.timeout) as response:
             payload = json.loads(response.read(65536))
-            if response.status != 200 or not isinstance(payload, dict) or payload.get("status") not in {"ok", "healthy"}:
+            if (
+                response.status != 200
+                or not isinstance(payload, dict)
+                or payload.get("status") != "ok"
+                or payload.get("database") != "ok"
+            ):
                 raise ValueError("Неожиданный ответ health endpoint")
             result["application"] = "ok"
     except (HTTPError, URLError, OSError, ValueError) as exc:

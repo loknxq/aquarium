@@ -6,22 +6,35 @@
 
 [Открыть Aquarium Monitor](https://aquarium-monitor-delta.vercel.app) · [Проверить подключение к Neon](https://aquarium-monitor-delta.vercel.app/health)
 
-Рабочий стенд опубликован через Vercel CLI. Для обновления из корня репозитория один раз привяжите папку командой `npx vercel link --project aquarium-monitor`, затем запустите `npx vercel deploy --prod`. Пуш в `main` сам по себе не запускает этот деплой.
+## Запуск
 
-## Развёртывание нового проекта
-
-1. **Neon.** Создайте проект на тарифе Free. Для готовой конфигурации Vercel выберите в Neon регион **AWS Europe (Frankfurt)**. Нажмите **Connect**, отключите **Connection pooling** и скопируйте строку из поля **Connection string**. Нужна строка `postgresql://…` без обрамления `psql` или кавычек. FastAPI сам создаст таблицы и справочник параметров при первом старте. 
-2. **GitHub.** Распакуйте архив и загрузите исходники из папки `aquarium_monitor` в корень собственного репозитория. Подойдёт личный приватный репозиторий. Файлы `.python-version`, `.gitignore` и `.vercelignore` тоже нужны. Папки `artifacts` и `reports` нужны для отчёта и могут остаться на компьютере. Секреты в GitHub не загружайте.
-3. **Vercel.** В аккаунте Hobby выберите **Add New → Project** и импортируйте репозиторий. Выберите **FastAPI**, если фреймворк не определился автоматически. Оставьте стандартные поля сборки и включённый параметр **Automatically expose System Environment Variables**. Перед **Deploy** внесите две переменные в **Environment Variables** для **Production**.
+1. **Neon.** Создайте проект на тарифе Free. Для готовой конфигурации Vercel выберите в Neon регион **AWS Europe (Frankfurt)**. Нажмите **Connect**, отключите **Connection pooling** и скопируйте строку из поля **Connection string**. Нужна строка `postgresql://…` без обрамления `psql` или кавычек. FastAPI сам создаст таблицы и справочник параметров при первом старте.
+2. **GitHub.** Используйте репозиторий с исходниками приложения и настройками сборки.
+3. **Vercel.** Используйте существующий проект или создайте новый проект FastAPI. Оставьте включённым **Automatically expose System Environment Variables**. Внесите две переменные в **Environment Variables** для **Production**.
 
 | Переменная | Что указать |
 | --- | --- |
 | `DATABASE_URL` | Строка из Neon целиком. Приложение само переключает её на asyncpg и проверяет TLS-сертификат PostgreSQL. |
 | `SECRET_KEY` | Уникальный секрет. Сгенерировать локально можно командой `python -c "import secrets; print(secrets.token_urlsafe(48))"`. Скопируйте значение прямо в Vercel. |
 
-После **Deploy** откройте ссылку из **Production → Domains**, например `https://имя-проекта.vercel.app`. Пользовательская учётная запись Vercel управляет проектом. Neon предоставляет роль с доступом к базе этого проекта. Переменные привязаны к Production. Для отдельного Preview при необходимости используйте другую базу и ключ. При добавлении нестандартного домена укажите его в `ALLOWED_HOSTS` через запятую без схемы и повторите деплой.
+Пользовательская учётная запись Vercel управляет проектом. Neon предоставляет роль с доступом к базе. При добавлении нестандартного домена укажите его в `ALLOWED_HOSTS` через запятую без схемы.
 
-## Проверки для отчёта
+## Непрерывная интеграция и поставка
+
+`Application CI/CD` на GitHub Actions проверяет push в `main`, `master` и ветки `release/**`, а также pull request в `main` и `master`. Две задачи выполняют один набор pytest на SQLite и PostgreSQL 15. Для PostgreSQL создаётся временный контейнер с отдельной базой. Каждая задача сохраняет свой JUnit XML. После обеих задач CI собирает целевой образ Docker `runtime`. Ручной workflow сборки позволяет при необходимости опубликовать образ в GHCR с тегом SHA.
+
+Поставка запускается на push в `main` после успешных тестов и сборки. В **Settings → Environments** создайте `production`, разрешите развёртывание из `main` и задайте его параметры:
+
+| Параметр | Значение |
+| --- | --- |
+| Переменные `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID` | Идентификаторы из `.vercel/project.json` после `vercel link`. |
+| Переменная `VERCEL_PRODUCTION_URL` | Публичный HTTPS-адрес проекта без завершающего слеша. |
+| Секрет `VERCEL_TOKEN` | Токен учётной записи с доступом к данному проекту. |
+| Секрет `VERCEL_AUTOMATION_BYPASS_SECRET` | Нужен для проверки временного URL, если в Vercel включена Deployment Protection. |
+
+Деплой Git-интеграции отключён в `vercel.json`. GitHub Actions передаёт исходники конкретного SHA в Vercel. После сборки на Vercel workflow проверяет `/health/live` и `/health` на временном URL, назначает production-домен и повторно проверяет публичный `/health`. Закрепите задачи **Tests (sqlite)**, **Tests (postgresql)** и **Build runtime image** как обязательные проверки ветки `main`. Если проблема обнаружена после назначения домена, восстановите ранее проверенный deployment из Vercel Deployments и проверьте `/health`.
+
+## Локальные проверки
 
 - **Работоспособность.** Откройте `/health/live` и `/health`. Оба должны давать HTTP 200, а `/health` дополнительно возвращает `"database":"ok"`. Зарегистрируйте учебную учётную запись, создайте аквариум, добавьте измерение, проверьте историю и экспорт CSV. Убедитесь, что после повторного деплоя измерение доступно.
 - **HTTPS и сессия.** Проверьте доверенный сертификат на предоставленном домене и флаги Secure, HttpOnly и SameSite у cookie `session`. Значение cookie на скриншоте закройте.
@@ -48,9 +61,9 @@ docker compose -f docker-compose.test.yml down
 
 Для тестов на изолированной SQLite установите `requirements-dev.txt` в локальное окружение Python 3.12 и запустите `python -m pytest -q` без переменных `TEST_DATABASE_URL` и `TEST_DB_NAME`. Чтобы получить развёрнутый протокол защитных проверок, выполните `python -m pytest tests/test_http_security.py tests/test_regressions.py -v`.
 
-## Что покрывает задание
+## Развёртывание на собственной виртуальной машине
 
-Vercel подходит, если в задании принимается управляемая платформа. Вы настраиваете проект, зависимости, переменные, HTTPS, WAF и мониторинг приложения. Операционную систему, системные учётные записи Linux, обновления хоста и его сетевые порты обслуживают провайдеры. Если нужно показать ручную настройку ОС и создание пользователя Linux, это делается на виртуальной машине.
+Профиль [Ubuntu Server и Docker Compose](deploy/README.md) описывает установку ОС и зависимостей, создание пользователя, настройку портов и TLS, запуск и проверку состояния сервера. Профиль Vercel остаётся основным вариантом облачной поставки.
 
 ## Документация
 
@@ -59,3 +72,5 @@ Vercel подходит, если в задании принимается уп�
 - [Ограничение запросов в Vercel WAF](https://vercel.com/docs/vercel-firewall/vercel-waf/rate-limiting)
 - [Тарифы Neon](https://neon.com/pricing)
 - [Подключение к Neon](https://neon.com/docs/connect/connect-from-any-app)
+- [Подготовка релиза Vercel без назначения домена](https://vercel.com/docs/cli/deploy#skip-domain)
+- [Назначение production-домена](https://vercel.com/docs/cli/promote)
