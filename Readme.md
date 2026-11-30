@@ -2,7 +2,13 @@
 
 Для учебного приложения используются **Vercel Hobby** и **Neon Free**. Vercel запускает FastAPI и выдаёт адрес `*.vercel.app` с HTTPS. Neon хранит учётные записи, аквариумы и измерения в PostgreSQL. Проект рассчитан на бесплатные квоты обоих сервисов.
 
-## Запуск
+## Публичный стенд
+
+[Открыть Aquarium Monitor](https://aquarium-monitor-delta.vercel.app) · [Проверить подключение к Neon](https://aquarium-monitor-delta.vercel.app/health)
+
+Рабочий стенд опубликован через Vercel CLI. Для обновления из корня репозитория один раз привяжите папку командой `npx vercel link --project aquarium-monitor`, затем запустите `npx vercel deploy --prod`. Пуш в `main` сам по себе не запускает этот деплой.
+
+## Развёртывание нового проекта
 
 1. **Neon.** Создайте проект на тарифе Free. Для готовой конфигурации Vercel выберите в Neon регион **AWS Europe (Frankfurt)**. Нажмите **Connect**, отключите **Connection pooling** и скопируйте строку из поля **Connection string**. Нужна строка `postgresql://…` без обрамления `psql` или кавычек. FastAPI сам создаст таблицы и справочник параметров при первом старте. 
 2. **GitHub.** Распакуйте архив и загрузите исходники из папки `aquarium_monitor` в корень собственного репозитория. Подойдёт личный приватный репозиторий. Файлы `.python-version`, `.gitignore` и `.vercelignore` тоже нужны. Папки `artifacts` и `reports` нужны для отчёта и могут остаться на компьютере. Секреты в GitHub не загружайте.
