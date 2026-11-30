@@ -10,7 +10,7 @@ document.addEventListener('DOMContentLoaded', function() {
             formData.append('password', document.getElementById('password').value);
             
             try {
-                const response = await fetch('/api/login', {
+                const response = await apiFetch('/api/login', {
                     method: 'POST',
                     body: formData
                 });
@@ -18,7 +18,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (response.ok) {
                     window.location.href = '/dashboard';
                 } else {
-                    showError(data.error);
+                    showError(apiErrorMessage(data));
                 }
             } catch (err) {
                 showError('Ошибка соединения');
@@ -34,7 +34,7 @@ document.addEventListener('DOMContentLoaded', function() {
             formData.append('password', document.getElementById('password').value);
             
             try {
-                const response = await fetch('/api/register', {
+                const response = await apiFetch('/api/register', {
                     method: 'POST',
                     body: formData
                 });
@@ -42,7 +42,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (response.ok) {
                     window.location.href = '/dashboard';
                 } else {
-                    showError(data.error);
+                    showError(apiErrorMessage(data));
                 }
             } catch (err) {
                 showError('Ошибка соединения');

@@ -1,11 +1,11 @@
-﻿
+
 import json
 import pytest
 from httpx import AsyncClient
 
 
 class TestIntegration:
-    async def test_full_user_flow(self, client: AsyncClient):
+    async def test_full_user_flow(self, client: AsyncClient, test_parameters):
         """Полный сценарий использования приложения"""
         
         # 1. Регистрация
@@ -22,8 +22,7 @@ class TestIntegration:
         assert params_response.status_code == 200
         parameters = params_response.json()
         
-        if len(parameters) == 0:
-            pytest.skip("No parameters found in database")
+        assert len(parameters) >= 3
         
         param_ids = [p["id"] for p in parameters[:3]]
         

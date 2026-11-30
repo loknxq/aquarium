@@ -1,389 +1,561 @@
-from fastapi import FastAPI, Depends, HTTPException, status, Request, Form
-from fastapi.responses import JSONResponse, FileResponse, StreamingResponse
-from fastapi.staticfiles import StaticFiles
-from starlette.middleware.sessions import SessionMiddleware
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, desc, delete
-from datetime import datetime, date
-import json
-import pandas as pd
+"""Aquarium Monitor web application and session-authenticated API."""
+
+import asyncio
+import base64
+import binascii
+import csv
+import hashlib
+import hmac
 import io
-import os
+import json
+import logging
+import re
+import secrets
+from contextlib import asynccontextmanager
+from datetime import date
+from pathlib import Path
 from typing import List, Optional
+from urllib.parse import urlsplit
+
+from fastapi import Depends, FastAPI, Form, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy import delete, desc, func, select, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.sessions import SessionMiddleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from app.auth import authenticate_user, create_user, get_user_by_username
 from app.core.config import settings
-
-from app.database import get_engine, get_db, Base
-from app.models.user import User
-from app.models.aquarium import Aquarium, Parameter, AquariumParameter
+from app.core.passwords import hash_password, validate_password, validate_username, verify_password
+from app.core.request_security import RequestSecurityMiddleware
+from app.database import Base, get_db, get_engine
+from app.models.aquarium import Aquarium, AquariumParameter, Parameter
 from app.models.measurement import Measurement
-from app.auth import create_user, authenticate_user, get_user_by_username, hash_password, verify_password
-from app.services.recommendations import get_recommendations, INHABITANT_PARAMETERS
+from app.models.user import User
+from app.services.recommendations import INHABITANT_PARAMETERS, get_recommendations
+from app.utils.validators import validate_measurement_value
 
-app = FastAPI(title="Aquarium Monitor API")
 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+logger = logging.getLogger("aquarium")
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 SECRET_KEY = settings.SECRET_KEY
 
+PARAMETERS_DB = [
+    {"name": "temperature", "display_name": "Температура", "unit": "C"},
+    {"name": "ph", "display_name": "pH", "unit": ""},
+    {"name": "ammonia", "display_name": "Аммиак", "unit": "mg/L"},
+    {"name": "nitrites", "display_name": "Нитриты", "unit": "mg/L"},
+    {"name": "nitrates", "display_name": "Нитраты", "unit": "mg/L"},
+    {"name": "gh", "display_name": "Жесткость GH", "unit": "dGH"},
+    {"name": "kh", "display_name": "Жесткость KH", "unit": "dKH"},
+    {"name": "co2", "display_name": "CO2", "unit": "mg/L"},
+    {"name": "salinity", "display_name": "Соленость", "unit": "SG"},
+    {"name": "calcium", "display_name": "Кальций", "unit": "mg/L"},
+    {"name": "magnesium", "display_name": "Магний", "unit": "mg/L"},
+    {"name": "phosphates", "display_name": "Фосфаты", "unit": "mg/L"},
+]
+
+
+async def init_parameters(db: AsyncSession):
+    existing = set((await db.execute(select(Parameter.name))).scalars())
+    for parameter in PARAMETERS_DB:
+        if parameter["name"] not in existing:
+            db.add(Parameter(**parameter))
+    await db.flush()
+
+
+async def startup():
+    async with get_engine().begin() as connection:
+        if connection.dialect.name == "postgresql":
+            # Coordinate schema creation and seeding between cold starts.
+            await connection.execute(text("SELECT pg_advisory_xact_lock(4286026711472341)"))
+        await connection.run_sync(Base.metadata.create_all)
+        async with AsyncSession(bind=connection) as db:
+            await init_parameters(db)
+    logger.info("Application startup completed")
+
+
+@asynccontextmanager
+async def lifespan(application):
+    await startup()
+    try:
+        yield
+    finally:
+        await get_engine().dispose()
+
+
+app = FastAPI(title="Aquarium Monitor API", lifespan=lifespan)
+# SessionMiddleware must run before our middleware reads request.session.
+app.add_middleware(RequestSecurityMiddleware)
 app.add_middleware(
     SessionMiddleware,
     secret_key=SECRET_KEY,
-    max_age=60 * 60 * 24 * 7
+    max_age=settings.SESSION_MAX_AGE,
+    https_only=settings.secure_cookies,
+    same_site="lax",
 )
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.allowed_hosts)
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
-app.mount("/static", StaticFiles(directory="app/static"), name="static")
 
-PARAMETERS_DB = [
-    {"id": 1, "name": "temperature", "display_name": "Температура", "unit": "C"},
-    {"id": 2, "name": "ph", "display_name": "pH", "unit": ""},
-    {"id": 3, "name": "ammonia", "display_name": "Аммиак", "unit": "mg/L"},
-    {"id": 4, "name": "nitrites", "display_name": "Нитриты", "unit": "mg/L"},
-    {"id": 5, "name": "nitrates", "display_name": "Нитраты", "unit": "mg/L"},
-    {"id": 6, "name": "gh", "display_name": "Жесткость GH", "unit": "dGH"},
-    {"id": 7, "name": "kh", "display_name": "Жесткость KH", "unit": "dKH"},
-    {"id": 8, "name": "co2", "display_name": "CO2", "unit": "mg/L"},
-    {"id": 9, "name": "salinity", "display_name": "Соленость", "unit": "SG"},
-    {"id": 10, "name": "calcium", "display_name": "Кальций", "unit": "mg/L"},
-    {"id": 11, "name": "magnesium", "display_name": "Магний", "unit": "mg/L"},
-    {"id": 12, "name": "phosphates", "display_name": "Фосфаты", "unit": "mg/L"}
-]
+@app.exception_handler(StarletteHTTPException)
+async def http_error(request: Request, exc: StarletteHTTPException):
+    return JSONResponse({"error": exc.detail}, status_code=exc.status_code, headers=exc.headers)
 
-async def init_parameters(db: AsyncSession):
-    for param in PARAMETERS_DB:
-        result = await db.execute(select(Parameter).where(Parameter.name == param["name"]))
-        existing = result.scalar_one_or_none()
-        if not existing:
-            db.add(Parameter(name=param["name"], display_name=param["display_name"], unit=param["unit"]))
-    await db.commit()
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    # Do not echo submitted passwords or request bodies in validation responses.
+    details = [{"loc": list(e["loc"]), "msg": e["msg"], "type": e["type"]} for e in exc.errors()]
+    return JSONResponse({"error": "Некорректные параметры запроса", "detail": details}, status_code=422)
+
+
+def authentication_stamp(user: User) -> str:
+    return hmac.new(SECRET_KEY.encode(), user.password_hash.encode(), hashlib.sha256).hexdigest()
+
+
+def authenticate_session(request: Request, user: User) -> None:
+    # Preserve the CSRF token that the browser has already obtained.
+    request.session["user_id"] = user.id
+    request.session["auth_version"] = authentication_stamp(user)
+
 
 async def get_current_user(request: Request, db: AsyncSession):
     user_id = request.session.get("user_id")
-    if not user_id:
+    stamp = request.session.get("auth_version")
+    if type(user_id) is not int or not isinstance(stamp, str):
         return None
-    result = await db.execute(select(User).where(User.id == user_id))
-    return result.scalar_one_or_none()
+    user = (await db.execute(select(User).where(User.id == user_id, User.is_active.is_(True)))).scalar_one_or_none()
+    if user is None or not hmac.compare_digest(stamp.encode(), authentication_stamp(user).encode()):
+        return None
+    return user
 
-@app.on_event("startup")
-async def startup():
-    async with get_engine().begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    async for db in get_db():
-        await init_parameters(db)
-        break
-# HTML страницы
+
+async def require_user(request: Request, db: AsyncSession) -> User:
+    user = await get_current_user(request, db)
+    if user is None:
+        raise HTTPException(401, "Не авторизован")
+    return user
+
+
+async def owned_aquarium(request: Request, db: AsyncSession, aquarium_id: int, lock: bool = False) -> Aquarium:
+    user = await require_user(request, db)
+    query = select(Aquarium).where(Aquarium.id == aquarium_id, Aquarium.user_id == user.id)
+    if lock:
+        # PostgreSQL serializes concurrent updates for the same aquarium.
+        query = query.with_for_update()
+    aquarium = (await db.execute(query)).scalar_one_or_none()
+    if aquarium is None:
+        raise HTTPException(404, "Аквариум не найден")
+    return aquarium
+
+
+def parse_date(value: str, field_name: str) -> date:
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        raise HTTPException(422, f"{field_name}: ожидается дата в формате YYYY-MM-DD")
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise HTTPException(422, f"{field_name}: некорректная дата") from exc
+
+
+def date_range(start_date: Optional[str], end_date: Optional[str]):
+    start = parse_date(start_date, "start_date") if start_date is not None else None
+    end = parse_date(end_date, "end_date") if end_date is not None else None
+    if start is not None and end is not None and start > end:
+        raise HTTPException(422, "Начальная дата не может быть позже конечной")
+    return start, end
+
+
+async def selected_parameters(db: AsyncSession, aquarium_id: int):
+    result = await db.execute(
+        select(Parameter).join(AquariumParameter, AquariumParameter.parameter_id == Parameter.id)
+        .where(AquariumParameter.aquarium_id == aquarium_id).distinct().order_by(Parameter.id)
+    )
+    return result.scalars().all()
+
+
+async def measurement_rows(db: AsyncSession, aquarium_id: int, start=None, end=None):
+    query = select(Measurement, Parameter).join(Parameter, Parameter.id == Measurement.parameter_id)
+    query = query.where(Measurement.aquarium_id == aquarium_id)
+    if start is not None:
+        query = query.where(Measurement.date >= start)
+    if end is not None:
+        query = query.where(Measurement.date <= end)
+    return (await db.execute(query.order_by(Measurement.date, Measurement.id))).all()
+
+
+def validate_photo(photo: Optional[str]) -> Optional[str]:
+    if not photo or not photo.strip():
+        return None
+    photo = photo.strip()
+    if any(ord(char) < 32 or ord(char) == 127 or char.isspace() or char in "<>\"'" for char in photo):
+        raise HTTPException(400, "Некорректный адрес фотографии")
+    if photo.startswith("data:"):
+        match = re.fullmatch(r"data:image/(png|jpeg|webp|gif);base64,([A-Za-z0-9+/]*={0,2})", photo)
+        if match is None:
+            raise HTTPException(400, "Разрешены фотографии PNG, JPEG, WebP и GIF")
+        try:
+            content = base64.b64decode(match.group(2), validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise HTTPException(400, "Некорректные данные фотографии") from exc
+        if not content or len(content) > 2 * 1024 * 1024:
+            raise HTTPException(400, "Размер фотографии должен быть не более 2 МБ")
+        kind = match.group(1)
+        signatures = {
+            "png": content.startswith(b"\x89PNG\r\n\x1a\n"),
+            "jpeg": content.startswith(b"\xff\xd8\xff"),
+            "gif": content.startswith((b"GIF87a", b"GIF89a")),
+            "webp": content.startswith(b"RIFF") and content[8:12] == b"WEBP",
+        }
+        if not signatures[kind]:
+            raise HTTPException(400, "Формат содержимого фотографии не соответствует её типу")
+        return photo
+    try:
+        parsed = urlsplit(photo)
+        if parsed.scheme not in {"https", "http"} or not parsed.hostname or parsed.username or parsed.password:
+            raise ValueError
+        _ = parsed.port
+    except ValueError as exc:
+        raise HTTPException(400, "Для фотографии требуется HTTP(S) URL или изображение") from exc
+    if len(photo) > 2048:
+        raise HTTPException(400, "Слишком длинный адрес фотографии")
+    return photo
+
+
+def unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def reject_json_constant(value):
+    raise ValueError("non-finite JSON number")
+
+
+# HTML pages contain no private data. Their API requests enforce ownership.
 @app.get("/")
 async def index():
-    return FileResponse("app/static/index.html")
+    return FileResponse(STATIC_DIR / "index.html")
+
 
 @app.get("/login")
 async def login_page():
-    return FileResponse("app/static/login.html")
+    return FileResponse(STATIC_DIR / "login.html")
+
 
 @app.get("/register")
 async def register_page():
-    return FileResponse("app/static/register.html")
+    return FileResponse(STATIC_DIR / "register.html")
+
 
 @app.get("/dashboard")
 async def dashboard_page():
-    return FileResponse("app/static/dashboard.html")
+    return FileResponse(STATIC_DIR / "dashboard.html")
+
 
 @app.get("/aquarium/create")
 async def create_aquarium_page():
-    return FileResponse("app/static/aquarium_create.html")
+    return FileResponse(STATIC_DIR / "aquarium_create.html")
+
 
 @app.get("/profile")
 async def profile_page():
-    return FileResponse("app/static/profile.html")
+    return FileResponse(STATIC_DIR / "profile.html")
+
 
 @app.get("/aquarium/{aquarium_id}")
-async def aquarium_detail_page():
-    return FileResponse("app/static/aquarium_detail.html")
+async def aquarium_detail_page(aquarium_id: int):
+    return FileResponse(STATIC_DIR / "aquarium_detail.html")
 
-# API маршруты
+
+@app.get("/health/live")
+async def health_live():
+    return {"status": "ok"}
+
+
+@app.get("/health")
+async def health(db: AsyncSession = Depends(get_db)):
+    try:
+        await asyncio.wait_for(
+            db.execute(text("SELECT 1")), timeout=12 if settings.vercel_deployed else 2
+        )
+    except Exception:
+        # Driver connection failures and timed-out queries all mean not ready.
+        # Do not put connection strings or driver exception text in the response.
+        logger.warning("Database readiness check failed")
+        return JSONResponse({"status": "unavailable"}, status_code=503)
+    return {"status": "ok", "database": "ok"}
+
+
+@app.get("/api/csrf")
+async def csrf(request: Request):
+    token = request.session.get("csrf_token")
+    if not isinstance(token, str) or not token:
+        token = secrets.token_urlsafe(32)
+        request.session["csrf_token"] = token
+    return {"csrf_token": token}
+
+
 @app.get("/api/user")
 async def get_user(request: Request, db: AsyncSession = Depends(get_db)):
-    user = await get_current_user(request, db)
-    if not user:
-        return JSONResponse(status_code=401, content={"error": "Not authenticated"})
-    return JSONResponse(content={"id": user.id, "username": user.username})
+    user = await require_user(request, db)
+    return {"id": user.id, "username": user.username}
+
 
 @app.post("/api/register")
 async def register(request: Request, username: str = Form(...), password: str = Form(...), db: AsyncSession = Depends(get_db)):
-    existing = await get_user_by_username(db, username)
-    if existing:
-        return JSONResponse(status_code=400, content={"error": "Пользователь уже существует"})
-    user = await create_user(db, username, password)
-    request.session["user_id"] = user.id
-    return JSONResponse(content={"success": True, "user_id": user.id, "username": user.username})
+    try:
+        username = validate_username(username)
+        validate_password(password)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if await get_user_by_username(db, username) is not None:
+        raise HTTPException(400, "Пользователь уже существует")
+    try:
+        user = await create_user(db, username, password)
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(400, "Пользователь уже существует") from exc
+    authenticate_session(request, user)
+    return {"success": True, "user_id": user.id, "username": user.username}
+
 
 @app.post("/api/login")
 async def login(request: Request, username: str = Form(...), password: str = Form(...), db: AsyncSession = Depends(get_db)):
     user = await authenticate_user(db, username, password)
-    if not user:
-        return JSONResponse(status_code=401, content={"error": "Неверный логин или пароль"})
-    request.session["user_id"] = user.id
-    return JSONResponse(content={"success": True, "user_id": user.id, "username": user.username})
+    if user is None:
+        raise HTTPException(401, "Неверный логин или пароль")
+    authenticate_session(request, user)
+    return {"success": True, "user_id": user.id, "username": user.username}
+
 
 @app.post("/api/logout")
 async def logout(request: Request):
-    request.session.clear()
-    return JSONResponse(content={"success": True})
+    request.session.pop("user_id", None)
+    request.session.pop("auth_version", None)
+    return {"success": True}
+
 
 @app.get("/api/aquariums")
 async def get_aquariums(request: Request, db: AsyncSession = Depends(get_db)):
-    user = await get_current_user(request, db)
-    if not user:
-        return JSONResponse(status_code=401, content={"error": "Not authenticated"})
-    result = await db.execute(select(Aquarium).where(Aquarium.user_id == user.id))
-    aquariums = result.scalars().all()
-    return JSONResponse(content=[{
-        "id": a.id,
-        "name": a.name,
-        "created_at": a.created_at.isoformat() if a.created_at else None,
-        "inhabitants": a.inhabitants,
-        "photo": a.photo
-    } for a in aquariums])
+    user = await require_user(request, db)
+    aquariums = (await db.execute(select(Aquarium).where(Aquarium.user_id == user.id).order_by(Aquarium.id))).scalars().all()
+    return [{
+        "id": aquarium.id, "name": aquarium.name,
+        "created_at": aquarium.created_at.isoformat() if aquarium.created_at else None,
+        "inhabitants": aquarium.inhabitants, "photo": aquarium.photo,
+    } for aquarium in aquariums]
+
 
 @app.post("/api/aquariums")
-async def create_aquarium(request: Request, name: str = Form(...), inhabitants: str = Form(...), parameters: List[int] = Form(...), photo: str = Form(None), db: AsyncSession = Depends(get_db)):
-    current_user = await get_current_user(request, db)
-    if not current_user:
-        return JSONResponse(status_code=401, content={"error": "Not authenticated"})
-    
-    if not name or len(name.strip()) == 0:
-        return JSONResponse(status_code=400, content={"error": "Название аквариума не может быть пустым"})
-    
-    if len(parameters) == 0:
-        return JSONResponse(status_code=400, content={"error": "Выберите хотя бы один параметр"})
-    
-    aquarium = Aquarium(name=name.strip(), user_id=current_user.id, inhabitants=inhabitants, photo=photo if photo and photo.strip() else None)
+async def create_aquarium(
+    request: Request, name: str = Form(...), inhabitants: str = Form(...),
+    parameters: List[int] = Form(...), photo: Optional[str] = Form(None),
+    db: AsyncSession = Depends(get_db),
+):
+    user = await require_user(request, db)
+    name = name.strip()
+    if not name:
+        raise HTTPException(400, "Название аквариума не может быть пустым")
+    if len(name) > 100:
+        raise HTTPException(400, "Название аквариума не должно превышать 100 символов")
+    if inhabitants not in INHABITANT_PARAMETERS:
+        raise HTTPException(400, "Неизвестный тип обитателей аквариума")
+    if not parameters or len(parameters) != len(set(parameters)):
+        raise HTTPException(400, "Выберите параметры без повторений")
+    existing_ids = set((await db.execute(select(Parameter.id).where(Parameter.id.in_(parameters)))).scalars())
+    if existing_ids != set(parameters):
+        raise HTTPException(400, "Выбран неизвестный параметр")
+    photo = validate_photo(photo)
+    aquarium = Aquarium(name=name, user_id=user.id, inhabitants=inhabitants, photo=photo)
     db.add(aquarium)
-    await db.flush()
-    for param_id in parameters:
-        db.add(AquariumParameter(aquarium_id=aquarium.id, parameter_id=param_id))
-    await db.commit()
-    return JSONResponse(content={"id": aquarium.id, "name": aquarium.name})
+    try:
+        await db.flush()
+        for parameter_id in parameters:
+            db.add(AquariumParameter(aquarium_id=aquarium.id, parameter_id=parameter_id))
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(409, "Не удалось сохранить аквариум из-за конфликта данных") from exc
+    return {"id": aquarium.id, "name": aquarium.name}
+
 
 @app.delete("/api/aquariums/{aquarium_id}")
 async def delete_aquarium(aquarium_id: int, request: Request, db: AsyncSession = Depends(get_db)):
-    user = await get_current_user(request, db)
-    if not user:
-        return JSONResponse(status_code=401, content={"error": "Not authenticated"})
-    await db.execute(delete(Aquarium).where(Aquarium.id == aquarium_id, Aquarium.user_id == user.id))
+    aquarium = await owned_aquarium(request, db, aquarium_id, lock=True)
+    await db.execute(delete(Aquarium).where(Aquarium.id == aquarium.id))
     await db.commit()
-    return JSONResponse(content={"success": True})
+    return {"success": True}
+
 
 @app.get("/api/aquariums/{aquarium_id}")
 async def get_aquarium(aquarium_id: int, request: Request, db: AsyncSession = Depends(get_db)):
-    user = await get_current_user(request, db)
-    if not user:
-        return JSONResponse(status_code=401, content={"error": "Not authenticated"})
-    result = await db.execute(select(Aquarium).where(Aquarium.id == aquarium_id, Aquarium.user_id == user.id))
-    aquarium = result.scalar_one_or_none()
-    if not aquarium:
-        return JSONResponse(status_code=404, content={"error": "Aquarium not found"})
-    
-    result_params = await db.execute(select(AquariumParameter).where(AquariumParameter.aquarium_id == aquarium_id))
-    aquarium_params = result_params.scalars().all()
-    param_ids = [ap.parameter_id for ap in aquarium_params]
-    result_params_list = await db.execute(select(Parameter).where(Parameter.id.in_(param_ids)))
-    parameters = result_params_list.scalars().all()
-    
-    return JSONResponse(content={
-        "id": aquarium.id,
-        "name": aquarium.name,
-        "inhabitants": aquarium.inhabitants,
+    aquarium = await owned_aquarium(request, db, aquarium_id)
+    parameters = await selected_parameters(db, aquarium_id)
+    return {
+        "id": aquarium.id, "name": aquarium.name, "inhabitants": aquarium.inhabitants,
         "photo": aquarium.photo,
-        "parameters": [{"id": p.id, "name": p.name, "display_name": p.display_name, "unit": p.unit} for p in parameters]
-    })
+        "parameters": [{"id": p.id, "name": p.name, "display_name": p.display_name, "unit": p.unit} for p in parameters],
+    }
+
 
 @app.get("/api/parameters")
 async def get_parameters_api(db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(Parameter))
-    params = result.scalars().all()
-    return JSONResponse(content=[{"id": p.id, "name": p.name, "display_name": p.display_name, "unit": p.unit} for p in params])
+    parameters = (await db.execute(select(Parameter).order_by(Parameter.id))).scalars().all()
+    return [{"id": p.id, "name": p.name, "display_name": p.display_name, "unit": p.unit} for p in parameters]
+
 
 @app.get("/api/aquariums/{aquarium_id}/measurements")
-async def get_measurements(aquarium_id: int, start_date: str = None, end_date: str = None, db: AsyncSession = Depends(get_db)):
-    query = select(Measurement).where(Measurement.aquarium_id == aquarium_id)
-    if start_date:
-        query = query.where(Measurement.date >= datetime.strptime(start_date, "%Y-%m-%d").date())
-    if end_date:
-        query = query.where(Measurement.date <= datetime.strptime(end_date, "%Y-%m-%d").date())
-    query = query.order_by(Measurement.date)
-    result = await db.execute(query)
-    measurements = result.scalars().all()
-    result_list = []
-    for m in measurements:
-        param_result = await db.execute(select(Parameter).where(Parameter.id == m.parameter_id))
-        param = param_result.scalar_one_or_none()
-        result_list.append({
-            "id": m.id,
-            "date": m.date.strftime("%Y-%m-%d"),
-            "parameter": param.name if param else "unknown",
-            "parameter_display": param.display_name if param else "Unknown",
-            "value": float(m.value),
-            "unit": param.unit if param else ""
-        })
-    return JSONResponse(content=result_list)
+async def get_measurements(
+    aquarium_id: int, request: Request, start_date: Optional[str] = None,
+    end_date: Optional[str] = None, db: AsyncSession = Depends(get_db),
+):
+    await owned_aquarium(request, db, aquarium_id)
+    start, end = date_range(start_date, end_date)
+    rows = await measurement_rows(db, aquarium_id, start, end)
+    return [{
+        "id": measurement.id, "date": measurement.date.isoformat(),
+        "parameter": parameter.name, "parameter_display": parameter.display_name,
+        "value": float(measurement.value), "unit": parameter.unit,
+    } for measurement, parameter in rows]
+
 
 @app.post("/api/aquariums/{aquarium_id}/measurements")
-async def add_measurement(request: Request, aquarium_id: int, date_str: str = Form(...), values: str = Form(...), db: AsyncSession = Depends(get_db)):
-    user = await get_current_user(request, db)
-    if not user:
-        return JSONResponse(status_code=401, content={"error": "Не авторизован"})
-    
-    result = await db.execute(select(Aquarium).where(Aquarium.id == aquarium_id, Aquarium.user_id == user.id))
-    aquarium = result.scalar_one_or_none()
-    if not aquarium:
-        return JSONResponse(status_code=404, content={"error": "Аквариум не найден"})
-    
+async def add_measurement(
+    request: Request, aquarium_id: int, date_str: str = Form(...),
+    values: str = Form(...), db: AsyncSession = Depends(get_db),
+):
+    await owned_aquarium(request, db, aquarium_id, lock=True)
+    measurement_date = parse_date(date_str, "date_str")
     try:
-        measurement_date = datetime.strptime(date_str, "%Y-%m-%d").date()
-    except:
-        measurement_date = date.today()
-    
-    try:
-        values_dict = json.loads(values)
-    except:
-        return JSONResponse(status_code=400, content={"error": "Неверный формат данных"})
-    
-    for param_name, value in values_dict.items():
-        try:
-            value = float(value)
-        except (ValueError, TypeError):
-            return JSONResponse(status_code=400, content={"error": f"Некорректное значение для параметра {param_name}"})
-        
-        if value < 0:
-            return JSONResponse(status_code=400, content={"error": f"Значение параметра {param_name} не может быть отрицательным"})
-        
-        if param_name == "temperature" and value > 50:
-            return JSONResponse(status_code=400, content={"error": "Температура не может быть выше 50°C"})
-        if param_name == "ph" and (value < 0 or value > 14):
-            return JSONResponse(status_code=400, content={"error": "pH должен быть в диапазоне 0-14"})
-        
-        param_result = await db.execute(select(Parameter).where(Parameter.name == param_name))
-        param = param_result.scalar_one_or_none()
-        if param:
-            existing_result = await db.execute(select(Measurement).where(
-                Measurement.aquarium_id == aquarium_id,
-                Measurement.parameter_id == param.id,
-                Measurement.date == measurement_date
+        values_dict = json.loads(values, object_pairs_hook=unique_json_object, parse_constant=reject_json_constant)
+    except (ValueError, RecursionError) as exc:
+        raise HTTPException(400, "Неверный формат данных измерений") from exc
+    if not isinstance(values_dict, dict) or not values_dict:
+        raise HTTPException(400, "Измерения должны быть непустым JSON-объектом")
+    parameters = {p.name: p for p in await selected_parameters(db, aquarium_id)}
+    validated_values = []
+    for name, value in values_dict.items():
+        if name not in parameters:
+            raise HTTPException(400, f"Параметр {name} не выбран для аквариума")
+        valid, error = validate_measurement_value(value, name)
+        if not valid:
+            raise HTTPException(400, error)
+        validated_values.append((parameters[name].id, float(value)))
+    # Validation finishes before any persistent object is changed or flushed.
+    ids = [parameter_id for parameter_id, _ in validated_values]
+    existing = (await db.execute(select(Measurement).where(
+        Measurement.aquarium_id == aquarium_id, Measurement.date == measurement_date,
+        Measurement.parameter_id.in_(ids),
+    ))).scalars().all()
+    by_parameter = {measurement.parameter_id: measurement for measurement in existing}
+    for parameter_id, value in validated_values:
+        if parameter_id in by_parameter:
+            by_parameter[parameter_id].value = value
+        else:
+            db.add(Measurement(
+                aquarium_id=aquarium_id, parameter_id=parameter_id,
+                date=measurement_date, value=value,
             ))
-            existing = existing_result.scalar_one_or_none()
-            if existing:
-                existing.value = value
-            else:
-                db.add(Measurement(
-                    aquarium_id=aquarium_id,
-                    parameter_id=param.id,
-                    date=measurement_date,
-                    value=value
-                ))
-    
-    await db.commit()
-    return JSONResponse(content={"success": True})
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(409, "Конфликт сохранения измерений") from exc
+    return {"success": True}
+
 
 @app.get("/api/aquariums/{aquarium_id}/measurements_pivot")
-async def get_measurements_pivot(aquarium_id: int, start_date: str = None, end_date: str = None, parameters: str = None, db: AsyncSession = Depends(get_db)):
-    query = select(Measurement).where(Measurement.aquarium_id == aquarium_id)
-    if start_date:
-        query = query.where(Measurement.date >= datetime.strptime(start_date, "%Y-%m-%d").date())
-    if end_date:
-        query = query.where(Measurement.date <= datetime.strptime(end_date, "%Y-%m-%d").date())
-    query = query.order_by(Measurement.date)
-    result = await db.execute(query)
-    measurements = result.scalars().all()
-    
-    result_params = await db.execute(select(AquariumParameter).where(AquariumParameter.aquarium_id == aquarium_id))
-    aquarium_params = result_params.scalars().all()
-    param_ids = [ap.parameter_id for ap in aquarium_params]
-    params_list = await db.execute(select(Parameter).where(Parameter.id.in_(param_ids)))
-    parameters_list = params_list.scalars().all()
-    
-    filter_param_names = None
-    if parameters:
-        filter_param_names = set(parameters.split(','))
-    
-    pivot_data = {}
-    for m in measurements:
-        date_str = m.date.strftime("%Y-%m-%d")
-        if date_str not in pivot_data:
-            pivot_data[date_str] = {"date": date_str}
-        param_result = await db.execute(select(Parameter).where(Parameter.id == m.parameter_id))
-        param = param_result.scalar_one_or_none()
-        if param and (not filter_param_names or param.name in filter_param_names):
-            pivot_data[date_str][param.name] = float(m.value)
-    
-    display_parameters = [p for p in parameters_list if not filter_param_names or p.name in filter_param_names]
-    
-    for param in display_parameters:
-        for date_str in pivot_data:
-            if param.name not in pivot_data[date_str]:
-                pivot_data[date_str][param.name] = None
-    
-    result_list = sorted(pivot_data.values(), key=lambda x: x["date"])
-    
-    return JSONResponse(content={
-        "data": result_list,
-        "parameters": [{"name": p.name, "display_name": p.display_name, "unit": p.unit} for p in display_parameters]
-    })
+async def get_measurements_pivot(
+    aquarium_id: int, request: Request, start_date: Optional[str] = None,
+    end_date: Optional[str] = None, parameters: Optional[str] = None,
+    db: AsyncSession = Depends(get_db),
+):
+    await owned_aquarium(request, db, aquarium_id)
+    start, end = date_range(start_date, end_date)
+    available = await selected_parameters(db, aquarium_id)
+    filter_names = {name.strip() for name in parameters.split(",")} if parameters else None
+    if filter_names and not filter_names.issubset({p.name for p in available}):
+        raise HTTPException(400, "Фильтр содержит невыбранный параметр")
+    displayed = [p for p in available if filter_names is None or p.name in filter_names]
+    allowed_names = {p.name for p in displayed}
+    pivot = {}
+    for measurement, parameter in await measurement_rows(db, aquarium_id, start, end):
+        if parameter.name not in allowed_names:
+            continue
+        day = measurement.date.isoformat()
+        pivot.setdefault(day, {"date": day})[parameter.name] = float(measurement.value)
+    for row in pivot.values():
+        for parameter in displayed:
+            row.setdefault(parameter.name, None)
+    return {
+        "data": sorted(pivot.values(), key=lambda row: row["date"]),
+        "parameters": [{"name": p.name, "display_name": p.display_name, "unit": p.unit} for p in displayed],
+    }
+
 
 @app.get("/api/recommendations/{aquarium_id}")
-async def get_recommendations_api(aquarium_id: int, db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(Aquarium).where(Aquarium.id == aquarium_id))
-    aquarium = result.scalar_one_or_none()
-    if not aquarium:
-        return JSONResponse(content={"recommendations": [], "has_issues": False})
-    result_meas = await db.execute(select(Measurement).where(Measurement.aquarium_id == aquarium_id).order_by(desc(Measurement.date)).limit(20))
-    latest_measurements = result_meas.scalars().all()
-    measurements_by_param = {}
-    for m in latest_measurements:
-        param_result = await db.execute(select(Parameter).where(Parameter.id == m.parameter_id))
-        param = param_result.scalar_one_or_none()
-        if param and param.name not in measurements_by_param:
-            measurements_by_param[param.name] = float(m.value)
-    recs = get_recommendations(aquarium.inhabitants, measurements_by_param)
-    return JSONResponse(content={"recommendations": recs, "has_issues": len(recs) > 0})
+async def get_recommendations_api(aquarium_id: int, request: Request, db: AsyncSession = Depends(get_db)):
+    aquarium = await owned_aquarium(request, db, aquarium_id)
+    # Find the latest value of each parameter, without the former global limit 20.
+    ranked = select(
+        Measurement.parameter_id.label("parameter_id"), Measurement.value.label("value"),
+        func.row_number().over(
+            partition_by=Measurement.parameter_id,
+            order_by=(desc(Measurement.date), desc(Measurement.id)),
+        ).label("position"),
+    ).where(Measurement.aquarium_id == aquarium_id).subquery()
+    query = select(Parameter.name, ranked.c.value).join(
+        ranked, ranked.c.parameter_id == Parameter.id
+    ).where(ranked.c.position == 1)
+    measurements = {name: float(value) for name, value in (await db.execute(query)).all()}
+    recommendations = get_recommendations(aquarium.inhabitants, measurements)
+    return {"recommendations": recommendations, "has_issues": bool(recommendations)}
+
 
 @app.get("/api/aquariums/{aquarium_id}/export")
 async def export_csv(aquarium_id: int, request: Request, db: AsyncSession = Depends(get_db)):
-    user = await get_current_user(request, db)
-    if not user:
-        return JSONResponse(status_code=401, content={"error": "Not authenticated"})
-    result = await db.execute(select(Aquarium).where(Aquarium.id == aquarium_id, Aquarium.user_id == user.id))
-    aquarium = result.scalar_one_or_none()
-    if not aquarium:
-        return JSONResponse(status_code=404, content={"error": "Aquarium not found"})
-    result_meas = await db.execute(select(Measurement).where(Measurement.aquarium_id == aquarium_id).order_by(Measurement.date))
-    measurements = result_meas.scalars().all()
-    data = []
-    for m in measurements:
-        param_result = await db.execute(select(Parameter).where(Parameter.id == m.parameter_id))
-        param = param_result.scalar_one_or_none()
-        data.append({
-            "Дата": m.date.strftime("%Y-%m-%d"),
-            "Параметр": param.display_name if param else "Unknown",
-            "Значение": float(m.value),
-            "Единица измерения": param.unit if param else ""
-        })
-    df = pd.DataFrame(data)
-    output = io.StringIO()
-    df.to_csv(output, index=False, encoding="utf-8-sig")
-    output.seek(0)
-    return StreamingResponse(iter([output.getvalue().encode("utf-8-sig")]), media_type="text/csv", headers={"Content-Disposition": f"attachment; filename=aquarium_{aquarium_id}_export.csv"})
+    await owned_aquarium(request, db, aquarium_id)
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(["Дата", "Параметр", "Значение", "Единица измерения"])
+    for measurement, parameter in await measurement_rows(db, aquarium_id):
+        writer.writerow([
+            measurement.date.isoformat(), parameter.display_name,
+            float(measurement.value), parameter.unit,
+        ])
+    return StreamingResponse(
+        iter([output.getvalue().encode("utf-8-sig")]), media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename=aquarium_{aquarium_id}_export.csv"},
+    )
+
 
 @app.post("/api/profile/change-password")
-async def change_password(request: Request, old_password: str = Form(...), new_password: str = Form(...), confirm_password: str = Form(...), db: AsyncSession = Depends(get_db)):
-    user = await get_current_user(request, db)
-    if not user:
-        return JSONResponse(status_code=401, content={"error": "Not authenticated"})
-    
+async def change_password(
+    request: Request, old_password: str = Form(...), new_password: str = Form(...),
+    confirm_password: str = Form(...), db: AsyncSession = Depends(get_db),
+):
+    user = await require_user(request, db)
     if new_password != confirm_password:
-        return JSONResponse(status_code=400, content={"error": "Новые пароли не совпадают"})
-    
-    if not verify_password(old_password, user.password_hash):
-        return JSONResponse(status_code=400, content={"error": "Неверный текущий пароль"})
-    
-    user.password_hash = hash_password(new_password)
+        raise HTTPException(400, "Новые пароли не совпадают")
+    try:
+        validate_password(new_password)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not await run_in_threadpool(verify_password, old_password, user.password_hash):
+        raise HTTPException(400, "Неверный текущий пароль")
+    user.password_hash = await run_in_threadpool(hash_password, new_password)
     await db.commit()
-    
-    return JSONResponse(content={"success": True})
+    # Password changes invalidate other previously issued session cookies.
+    authenticate_session(request, user)
+    return {"success": True}

@@ -1,6 +1,6 @@
 document.addEventListener('DOMContentLoaded', async function() {
     try {
-        const userResponse = await fetch('/api/user');
+        const userResponse = await apiFetch('/api/user');
         if (!userResponse.ok) {
             window.location.href = '/login';
             return;
@@ -9,8 +9,13 @@ document.addEventListener('DOMContentLoaded', async function() {
         document.getElementById('username').textContent = user.username;
         
         document.getElementById('logoutBtn').addEventListener('click', async function() {
-            await fetch('/api/logout', { method: 'POST' });
-            window.location.href = '/login';
+            try {
+                const response = await apiFetch('/api/logout', { method: 'POST' });
+                if (!response.ok) throw new Error(apiErrorMessage(await response.json()));
+                window.location.href = '/login';
+            } catch (error) {
+                showError(error.message);
+            }
         });
         
         document.getElementById('passwordForm').addEventListener('submit', changePassword);
@@ -37,7 +42,7 @@ async function changePassword(e) {
     formData.append('confirm_password', confirmPassword);
     
     try {
-        const response = await fetch('/api/profile/change-password', {
+        const response = await apiFetch('/api/profile/change-password', {
             method: 'POST',
             body: formData
         });
@@ -46,7 +51,7 @@ async function changePassword(e) {
             showSuccess('Пароль успешно изменен');
             document.getElementById('passwordForm').reset();
         } else {
-            showError(data.error);
+            showError(apiErrorMessage(data));
         }
     } catch (err) {
         showError('Ошибка соединения');

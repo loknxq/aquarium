@@ -1,8 +1,17 @@
 .env
 .env.*
 !.env.example
+.vercel/
 .venv/
 venv/
+node_modules/
 __pycache__/
 *.pyc
 .pytest_cache/
+.ruff_cache/
+*.db
+*.sqlite*
+backups/
+artifacts/
+reports/
+test-results/

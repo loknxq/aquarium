@@ -1,55 +1,90 @@
-document.addEventListener('DOMContentLoaded', async function() {
+document.addEventListener('DOMContentLoaded', async () => {
     try {
-        const userResponse = await fetch('/api/user');
-        if (!userResponse.ok) {
+        const response = await apiFetch('/api/user');
+        if (response.status === 401) {
             window.location.href = '/login';
             return;
         }
-        const user = await userResponse.json();
-        document.getElementById('username').textContent = user.username;
-        
-        await loadAquariums();
-        
-        document.getElementById('logoutBtn').addEventListener('click', async function() {
-            await fetch('/api/logout', { method: 'POST' });
-            window.location.href = '/login';
+        if (!response.ok) throw new Error('Не удалось загрузить профиль');
+        document.getElementById('username').textContent = (await response.json()).username;
+        document.getElementById('logoutBtn').addEventListener('click', async () => {
+            try {
+                const result = await apiFetch('/api/logout', {method: 'POST'});
+                if (!result.ok) throw new Error(apiErrorMessage(await result.json()));
+                window.location.href = '/login';
+            } catch (error) {
+                alert(error.message);
+            }
         });
-    } catch (err) {
-        window.location.href = '/login';
+        await loadAquariums();
+    } catch (error) {
+        document.getElementById('aquariumsGrid').textContent = error.message;
     }
 });
 
-async function loadAquariums() {
-    const response = await fetch('/api/aquariums');
-    const aquariums = await response.json();
-    const grid = document.getElementById('aquariumsGrid');
-    
-    if (aquariums.length === 0) {
-        grid.innerHTML = '<div class="card"><p>У вас пока нет аквариумов. Создайте первый!</p></div>';
-        return;
+function safePhotoUrl(value) {
+    if (typeof value !== 'string') return null;
+    if (/^data:image\/(?:png|jpeg|gif|webp);base64,[a-z0-9+/=]+$/i.test(value)) return value;
+    try {
+        const url = new URL(value);
+        return ['http:', 'https:'].includes(url.protocol) ? url.href : null;
+    } catch (_) {
+        return null;
     }
-    
-    grid.innerHTML = aquariums.map(a => `
-        <div class="aquarium-card">
-            <button class="delete-btn" onclick="deleteAquarium(${a.id})">×</button>
-            <a href="/aquarium/${a.id}">
-                ${a.photo ? `<img src="${a.photo}" style="width:100%; height:150px; object-fit:cover; border-radius:8px; margin-bottom:10px;">` : ''}
-                <h3>${escapeHtml(a.name)}</h3>
-                <p>Создан: ${new Date(a.created_at).toLocaleDateString()}</p>
-            </a>
-        </div>
-    `).join('');
 }
 
-window.deleteAquarium = async function(id) {
-    if (confirm('Удалить аквариум? Все данные будут потеряны.')) {
-        await fetch(`/api/aquariums/${id}`, { method: 'DELETE' });
-        await loadAquariums();
+async function loadAquariums() {
+    const response = await apiFetch('/api/aquariums');
+    const data = await response.json();
+    if (!response.ok) throw new Error(apiErrorMessage(data));
+    const grid = document.getElementById('aquariumsGrid');
+    grid.replaceChildren();
+    if (data.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'card';
+        empty.textContent = 'У вас пока нет аквариумов. Создайте первый!';
+        grid.append(empty);
+        return;
     }
-};
+    data.forEach(aquarium => {
+        const card = document.createElement('div');
+        card.className = 'aquarium-card';
+        const remove = document.createElement('button');
+        remove.className = 'delete-btn';
+        remove.textContent = '×';
+        remove.setAttribute('aria-label', `Удалить ${aquarium.name}`);
+        remove.addEventListener('click', () => deleteAquarium(aquarium.id));
+        const link = document.createElement('a');
+        link.href = `/aquarium/${encodeURIComponent(aquarium.id)}`;
+        const photoUrl = safePhotoUrl(aquarium.photo);
+        if (photoUrl) {
+            const photo = document.createElement('img');
+            photo.src = photoUrl;
+            photo.alt = aquarium.name;
+            photo.loading = 'lazy';
+            photo.referrerPolicy = 'no-referrer';
+            photo.className = 'aquarium-photo';
+            link.append(photo);
+        }
+        const title = document.createElement('h3');
+        title.textContent = aquarium.name;
+        const created = document.createElement('p');
+        created.textContent = aquarium.created_at
+            ? `Создан: ${new Date(aquarium.created_at).toLocaleDateString('ru-RU')}`
+            : 'Дата создания не указана';
+        link.append(title, created);
+        card.append(remove, link);
+        grid.append(card);
+    });
+}
 
-function escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
+async function deleteAquarium(id) {
+    if (!confirm('Удалить аквариум? Все его замеры будут удалены.')) return;
+    try {
+        const response = await apiFetch(`/api/aquariums/${encodeURIComponent(id)}`, {method: 'DELETE'});
+        if (!response.ok) throw new Error(apiErrorMessage(await response.json()));
+        await loadAquariums();
+    } catch (error) {
+        alert(error.message);
+    }
 }

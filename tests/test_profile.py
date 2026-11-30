@@ -1,4 +1,4 @@
-﻿
+
 import pytest
 from httpx import AsyncClient
 
@@ -17,12 +17,13 @@ class TestProfile:
                 "confirm_password": "newpass123"
             }
         )
-        if response.status_code == 200:
-            data = response.json()
-            assert data["success"] is True
-        else:
-            data = response.json()
-            assert "error" in data
+        assert response.status_code == 200, response.text
+        assert response.json()["success"] is True
+        await authenticated_client.post("/api/logout")
+        old_login = await authenticated_client.post("/api/login", data={"username": "authuser", "password": "authpass123"})
+        assert old_login.status_code == 401
+        new_login = await authenticated_client.post("/api/login", data={"username": "authuser", "password": "newpass123"})
+        assert new_login.status_code == 200
 
     async def test_change_password_wrong_old(
         self,

@@ -19,7 +19,7 @@
             <form id="createForm">
                 <div class="form-group">
                     <label>Название аквариума</label>
-                    <input type="text" id="name" class="form-control" required>
+                    <input type="text" id="name" class="form-control" maxlength="100" required>
                 </div>
                 <div class="form-group">
                     <label>Основные обитатели</label>
@@ -34,7 +34,7 @@
                 </div>
                 <div class="form-group">
                     <label>Фото аквариума</label>
-                    <input type="file" id="photo_input" accept="image/jpeg,image/png">
+                    <input type="file" id="photo_input" accept="image/jpeg,image/png,image/gif,image/webp">
                     <input type="hidden" id="photo_base64">
                     <img id="photo_preview" style="max-width: 200px; margin-top: 10px; display: none;">
                 </div>
@@ -46,6 +46,7 @@
             </form>
         </div>
     </div>
+    <script src="/static/js/api.js"></script>
     <script src="/static/js/aquarium_create.js"></script>
 </body>
 </html>

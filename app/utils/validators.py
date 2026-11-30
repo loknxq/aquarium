@@ -1,31 +1,45 @@
-def validate_measurement_value(value: float, param_name: str) -> tuple:
+"""Shared validation for unit tests and every measurement API write."""
+
+import math
+
+
+KNOWN_PARAMETERS = frozenset({
+    "temperature", "ph", "ammonia", "nitrites", "nitrates", "gh", "kh",
+    "co2", "salinity", "calcium", "magnesium", "phosphates",
+})
+
+
+def validate_measurement_value(value: float, param_name: str) -> tuple[bool, str]:
+    if param_name not in KNOWN_PARAMETERS:
+        return False, "Неизвестный параметр измерения"
     if value is None:
         return False, "Значение не может быть пустым"
-    
-    if param_name == "temperature":
-        if value < 0 or value > 45:
-            return False, "Температура должна быть в диапазоне 0-45°C"
-    elif param_name == "ph":
-        if value < 0 or value > 14:
-            return False, "pH должен быть в диапазоне 0-14"
-    elif param_name == "ammonia" or param_name == "nitrites":
-        if value < 0:
-            return False, "Значение не может быть отрицательным"
-        if value > 10:
-            return False, f"{param_name} не может превышать 10 мг/л"
-    elif param_name == "nitrates":
-        if value < 0:
-            return False, "Значение не может быть отрицательным"
-        if value > 200:
-            return False, "Нитраты не могут превышать 200 мг/л"
-    elif param_name == "gh" or param_name == "kh":
-        if value < 0 or value > 30:
-            return False, f"{param_name} должен быть в диапазоне 0-30"
-    elif param_name == "salinity":
-        if value < 1.000 or value > 1.040:
-            return False, "Соленость должна быть в диапазоне 1.000-1.040"
-    elif param_name == "calcium":
-        if value < 0 or value > 600:
-            return False, "Кальций должен быть в диапазоне 0-600 мг/л"
-    
+    if isinstance(value, bool):
+        return False, "Значение должно быть числом"
+    try:
+        value = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return False, "Значение должно быть числом"
+    if not math.isfinite(value):
+        return False, "Значение должно быть конечным числом"
+    # Numeric(10, 2) can store at most eight integer digits.
+    if value > 99999999.99:
+        return False, "Значение превышает допустимую точность хранения"
+    if value < 0:
+        suffix = " (допустимо 0-45°C)" if param_name == "temperature" else ""
+        return False, "Значение не может быть отрицательным" + suffix
+    if param_name == "temperature" and value > 45:
+        return False, "Температура должна быть в диапазоне 0-45°C"
+    if param_name == "ph" and value > 14:
+        return False, "pH должен быть в диапазоне 0-14"
+    if param_name in {"ammonia", "nitrites"} and value > 10:
+        return False, f"{param_name} не может превышать 10 мг/л"
+    if param_name == "nitrates" and value > 200:
+        return False, "Нитраты не могут превышать 200 мг/л"
+    if param_name in {"gh", "kh"} and value > 30:
+        return False, f"{param_name} должен быть в диапазоне 0-30"
+    if param_name == "salinity" and not 1.000 <= value <= 1.040:
+        return False, "Соленость должна быть в диапазоне 1.000-1.040"
+    if param_name == "calcium" and value > 600:
+        return False, "Кальций должен быть в диапазоне 0-600 мг/л"
     return True, "OK"

@@ -1,0 +1,11 @@
+.env
+.env.*
+.venv/
+.vercel/
+artifacts/
+backups/
+reports/
+tests/
+__pycache__/
+*.pyc
+*.zip

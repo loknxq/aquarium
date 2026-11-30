@@ -1,4 +1,4 @@
-﻿
+
 import json
 import pytest
 from httpx import AsyncClient
@@ -7,7 +7,7 @@ from httpx import AsyncClient
 class TestRecommendations:
     async def test_get_recommendations(
         self,
-        authenticated_client: AsyncClient,
+        owner_client: AsyncClient,
         test_aquarium_with_params
     ):
         """Получение рекомендаций для аквариума"""
@@ -17,7 +17,7 @@ class TestRecommendations:
             "ph": 8.0
         }
         
-        await authenticated_client.post(
+        write_response = await owner_client.post(
             f"/api/aquariums/{test_aquarium_with_params.id}/measurements",
             data={
                 "date_str": "2026-05-25",
@@ -25,13 +25,15 @@ class TestRecommendations:
             }
         )
         
-        response = await authenticated_client.get(
+        assert write_response.status_code == 200
+        response = await owner_client.get(
             f"/api/recommendations/{test_aquarium_with_params.id}"
         )
         assert response.status_code == 200
         data = response.json()
         assert "recommendations" in data
-        assert "has_issues" in data
+        assert data["has_issues"] is True
+        assert len(data["recommendations"]) >= 1
 
     async def test_get_recommendations_aquarium_not_found(
         self,
@@ -39,7 +41,4 @@ class TestRecommendations:
     ):
         """Рекомендации для несуществующего аквариума"""
         response = await authenticated_client.get("/api/recommendations/99999")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["recommendations"] == []
-        assert data["has_issues"] is False
+        assert response.status_code == 404

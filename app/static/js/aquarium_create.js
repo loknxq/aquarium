@@ -2,7 +2,7 @@ let aquariumId = null;
 
 document.addEventListener('DOMContentLoaded', async function() {
     try {
-        const userResponse = await fetch('/api/user');
+        const userResponse = await apiFetch('/api/user');
         if (!userResponse.ok) {
             window.location.href = '/login';
             return;
@@ -18,20 +18,33 @@ document.addEventListener('DOMContentLoaded', async function() {
 });
 
 async function loadParameters() {
-    const response = await fetch('/api/parameters');
+    const response = await apiFetch('/api/parameters');
     const parameters = await response.json();
     const container = document.getElementById('parameters_checkboxes');
     
-    container.innerHTML = parameters.map(p => `
-        <label class="checkbox-item">
-            <input type="checkbox" value="${p.id}" class="param-checkbox"> ${p.display_name} (${p.unit})
-        </label>
-    `).join('');
+    container.replaceChildren();
+    parameters.forEach(parameter => {
+        const label = document.createElement('label');
+        label.className = 'checkbox-item';
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.value = parameter.id;
+        checkbox.className = 'param-checkbox';
+        label.append(checkbox, document.createTextNode(` ${parameter.display_name} (${parameter.unit})`));
+        container.append(label);
+    });
 }
 
 function handlePhotoUpload(e) {
     const file = e.target.files[0];
     if (file) {
+        if (!['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(file.type) || file.size > 5 * 1024 * 1024) {
+            showError('Выберите PNG, JPEG, GIF или WebP размером до 5 МБ');
+            e.target.value = '';
+            document.getElementById('photo_base64').value = '';
+            document.getElementById('photo_preview').style.display = 'none';
+            return;
+        }
         const reader = new FileReader();
         reader.onload = function(event) {
             const img = new Image();
@@ -70,7 +83,7 @@ async function createAquarium(e) {
     selectedParams.forEach(p => formData.append('parameters', p));
     
     try {
-        const response = await fetch('/api/aquariums', {
+        const response = await apiFetch('/api/aquariums', {
             method: 'POST',
             body: formData
         });
@@ -78,7 +91,7 @@ async function createAquarium(e) {
         if (response.ok) {
             window.location.href = '/dashboard';
         } else {
-            showError(data.error);
+            showError(apiErrorMessage(data));
         }
     } catch (err) {
         showError('Ошибка при создании аквариума');

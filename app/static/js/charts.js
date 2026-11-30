@@ -57,16 +57,16 @@ function createChart(canvasId, data, parameters, filterParams) {
 }
 
 function updateChartWithFilter(aquariumId, startDate, endDate, filterParams) {
-    let url = `/api/measurements/${aquariumId}`;
+    let url = `/api/aquariums/${aquariumId}/measurements`;
     const params = [];
     if (startDate) params.push(`start_date=${startDate}`);
     if (endDate) params.push(`end_date=${endDate}`);
     if (params.length) url += '?' + params.join('&');
     
-    fetch(url)
+    apiFetch(url)
         .then(response => response.json())
         .then(data => {
-            fetch('/api/parameters')
+            apiFetch('/api/parameters')
                 .then(res => res.json())
                 .then(parameters => {
                     createChart('measurementChart', data, parameters, filterParams);

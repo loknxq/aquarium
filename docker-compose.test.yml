@@ -1,0 +1,39 @@
+# Standalone test stack: no production volumes, no exposed database ports.
+name: aquarium_monitor_tests
+
+services:
+  db_test:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:?Run python scripts/init_env.py}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
+      POSTGRES_DB: aquarium_test
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d aquarium_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  tests:
+    build:
+      context: .
+      target: test
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:?Run python scripts/init_env.py}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
+      POSTGRES_DB: aquarium_db
+      DB_HOST: db_test
+      DB_PORT: "5432"
+      TEST_DB_NAME: aquarium_test
+      SECRET_KEY: "${SECRET_KEY:?Set SECRET_KEY}"
+      SESSION_HTTPS_ONLY: "false"
+      ALLOWED_HOSTS: '["localhost","127.0.0.1","testserver","test"]'
+    depends_on:
+      db_test:
+        condition: service_healthy
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true

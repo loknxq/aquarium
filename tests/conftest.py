@@ -1,97 +1,160 @@
+"""Real application fixtures with an isolated database and the real CSRF checks.
+
+Without TEST_DATABASE_URL each test uses its own temporary SQLite file.
+An explicit PostgreSQL URL must point to a database ending in ``_test``;
+each test creates and removes only a fresh, random schema inside that database.
+No public tables or application databases are dropped or truncated.
+"""
+
+import os
+import secrets
+import uuid
+from collections.abc import AsyncGenerator
 
 import pytest
-import asyncio
-from typing import AsyncGenerator
-from httpx import AsyncClient, ASGITransport
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
+from httpx import ASGITransport, AsyncClient, Headers
+from sqlalchemy import event, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
-from sqlalchemy import text
 
+# Independent ephemeral test key; never import secrets from the submitted .env.
+os.environ["SECRET_KEY"] = secrets.token_urlsafe(48)
+os.environ["SESSION_HTTPS_ONLY"] = "false"
+os.environ["ALLOWED_HOSTS"] = '["test", "localhost", "127.0.0.1"]'
+
+from app.auth import hash_password
 from app.database import Base, get_db
 from app.main import app
-from app.models.user import User
-from app.models.aquarium import Aquarium, Parameter, AquariumParameter
+from app.models.aquarium import Aquarium, AquariumParameter, Parameter
 from app.models.measurement import Measurement
-from app.auth import hash_password
+from app.models.user import User
 
 
-from app.core.config import settings
+class CSRFClient(AsyncClient):
+    """A normal browser-like client: acquire a token, then send it with writes."""
 
-TEST_DATABASE_URL = settings.test_database_url
-
-engine = create_async_engine(
-    TEST_DATABASE_URL,
-    echo=False,
-    poolclass=NullPool
-)
-
-AsyncTestingSessionLocal = async_sessionmaker(
-    engine,
-    class_=AsyncSession,
-    expire_on_commit=False
-)
+    async def request(self, method, url, *args, **kwargs):
+        if method.upper() not in {"GET", "HEAD", "OPTIONS", "TRACE"}:
+            headers = Headers(kwargs.pop("headers", None))
+            if "X-CSRF-Token" not in headers:
+                token_response = await super().request("GET", "/api/csrf")
+                assert token_response.status_code == 200, token_response.text
+                headers["X-CSRF-Token"] = token_response.json()["csrf_token"]
+            kwargs["headers"] = headers
+        return await super().request(method, url, *args, **kwargs)
 
 
-@pytest.fixture(scope="session")
-def event_loop():
-    loop = asyncio.get_event_loop_policy().new_event_loop()
-    yield loop
-    loop.close()
-
-
-@pytest.fixture(autouse=True, scope="session")
-async def setup_database():
-    """Создание таблиц один раз перед всеми тестами"""
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
-        await conn.run_sync(Base.metadata.create_all)
-    yield
-
-
-@pytest.fixture
-async def db_session() -> AsyncGenerator[AsyncSession, None]:
-    """Сессия БД для тестов"""
-    async with AsyncTestingSessionLocal() as session:
-        yield session
+def require_test_database_url(value: str) -> str:
+    """Only dedicated PostgreSQL test databases may be selected explicitly."""
+    url = make_url(value)
+    if url.drivername != "postgresql+asyncpg":
+        raise ValueError("TEST_DATABASE_URL must use postgresql+asyncpg; omit it for temporary SQLite")
+    if not url.database or not url.database.endswith("_test"):
+        raise ValueError("TEST_DATABASE_URL must name a dedicated database ending in _test")
+    app_url = os.getenv("DATABASE_URL")
+    if app_url:
+        app_target = make_url(app_url)
+        if (app_target.host, app_target.port, app_target.database) == (url.host, url.port, url.database):
+            raise ValueError("The application and test database targets must differ")
+    if os.getenv("POSTGRES_DB") == url.database:
+        raise ValueError("The test database must differ from POSTGRES_DB")
+    return value
 
 
 @pytest.fixture(autouse=True)
-async def clean_db(db_session: AsyncSession):
-    """Очистка всех таблиц перед каждым тестом"""
-    # Удаляем данные в правильном порядке (сначала дочерние таблицы)
-    await db_session.execute(text("TRUNCATE TABLE measurements RESTART IDENTITY CASCADE"))
-    await db_session.execute(text("TRUNCATE TABLE aquarium_parameters RESTART IDENTITY CASCADE"))
-    await db_session.execute(text("TRUNCATE TABLE aquariums RESTART IDENTITY CASCADE"))
-    await db_session.execute(text("TRUNCATE TABLE users RESTART IDENTITY CASCADE"))
-    await db_session.execute(text("TRUNCATE TABLE parameters RESTART IDENTITY CASCADE"))
-    await db_session.commit()
-    yield
+def clean_app_state():
+    from app.core.request_security import auth_rate_limiter
 
-
-@pytest.fixture
-async def client(db_session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
-    """HTTP клиент для тестирования API"""
-    
-    async def override_get_db():
-        yield db_session
-    
-    app.dependency_overrides[get_db] = override_get_db
-    
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as ac:
-        yield ac
-    
+    auth_rate_limiter.reset()
     app.dependency_overrides.clear()
+    yield
+    app.dependency_overrides.clear()
+    auth_rate_limiter.reset()
 
 
 @pytest.fixture
-async def test_user(db_session: AsyncSession):
-    """Создание тестового пользователя"""
-    user = User(
-        username="testuser",
-        password_hash=hash_password("testpass123"),
-        is_active=True
-    )
+async def test_engine(tmp_path):
+    explicit_url = os.getenv("TEST_DATABASE_URL")
+    if not explicit_url and os.getenv("TEST_DB_NAME"):
+        from app.core.config import settings
+
+        explicit_url = settings.test_database_url
+    if explicit_url:
+        url = require_test_database_url(explicit_url)
+        schema = "aq_test_" + uuid.uuid4().hex
+        admin_engine = create_async_engine(url, poolclass=NullPool)
+        async with admin_engine.begin() as connection:
+            await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+        engine = create_async_engine(
+            url,
+            poolclass=NullPool,
+            connect_args={"server_settings": {"search_path": schema}},
+        )
+    else:
+        schema = None
+        admin_engine = None
+        engine = create_async_engine(
+            "sqlite+aiosqlite:///" + str(tmp_path / "aquarium_test.sqlite3"),
+            poolclass=NullPool,
+        )
+
+        @event.listens_for(engine.sync_engine, "connect")
+        def sqlite_foreign_keys(connection, record):
+            cursor = connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        yield engine
+    finally:
+        await engine.dispose()
+        if admin_engine is not None:
+            try:
+                async with admin_engine.begin() as connection:
+                    await connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+            finally:
+                await admin_engine.dispose()
+
+
+@pytest.fixture
+async def session_factory(test_engine):
+    return async_sessionmaker(test_engine, expire_on_commit=False)
+
+
+@pytest.fixture
+async def db_session(session_factory) -> AsyncGenerator[AsyncSession, None]:
+    async with session_factory() as session:
+        yield session
+
+
+@pytest.fixture
+async def client(session_factory) -> AsyncGenerator[CSRFClient, None]:
+    async def isolated_get_db():
+        async with session_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = isolated_get_db
+    async with CSRFClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as http_client:
+        yield http_client
+
+
+@pytest.fixture
+async def raw_client(client):
+    """No automatic CSRF header, for actual negative security tests."""
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as http_client:
+        yield http_client
+
+
+@pytest.fixture
+async def test_user(db_session):
+    user = User(username="testuser", password_hash=hash_password("testpass123"), is_active=True)
     db_session.add(user)
     await db_session.commit()
     await db_session.refresh(user)
@@ -99,13 +162,8 @@ async def test_user(db_session: AsyncSession):
 
 
 @pytest.fixture
-async def test_user2(db_session: AsyncSession):
-    """Второй тестовый пользователь"""
-    user = User(
-        username="testuser2",
-        password_hash=hash_password("testpass456"),
-        is_active=True
-    )
+async def test_user2(db_session):
+    user = User(username="testuser2", password_hash=hash_password("testpass456"), is_active=True)
     db_session.add(user)
     await db_session.commit()
     await db_session.refresh(user)
@@ -113,68 +171,54 @@ async def test_user2(db_session: AsyncSession):
 
 
 @pytest.fixture
-async def test_parameters(db_session: AsyncSession):
-    """Создание тестовых параметров"""
-    params = [
+async def test_parameters(db_session):
+    parameters = [
         Parameter(name="temperature", display_name="Температура", unit="C"),
         Parameter(name="ph", display_name="pH", unit=""),
         Parameter(name="ammonia", display_name="Аммиак", unit="mg/L"),
         Parameter(name="nitrites", display_name="Нитриты", unit="mg/L"),
         Parameter(name="nitrates", display_name="Нитраты", unit="mg/L"),
     ]
-    for param in params:
-        db_session.add(param)
+    db_session.add_all(parameters)
     await db_session.commit()
-    
-    return params
+    return parameters
 
 
 @pytest.fixture
-async def test_aquarium(db_session: AsyncSession, test_user: User):
-    """Создание тестового аквариума"""
-    aquarium = Aquarium(
-        name="Test Aquarium",
-        user_id=test_user.id,
-        inhabitants="tropical_fish"
+async def test_aquarium(db_session, test_user):
+    tank = Aquarium(name="Test Aquarium", user_id=test_user.id, inhabitants="tropical_fish")
+    db_session.add(tank)
+    await db_session.commit()
+    await db_session.refresh(tank)
+    return tank
+
+
+@pytest.fixture
+async def test_aquarium_with_params(db_session, test_aquarium, test_parameters):
+    db_session.add_all(
+        AquariumParameter(aquarium_id=test_aquarium.id, parameter_id=param.id)
+        for param in test_parameters
     )
-    db_session.add(aquarium)
-    await db_session.commit()
-    await db_session.refresh(aquarium)
-    return aquarium
-
-
-@pytest.fixture
-async def test_aquarium_with_params(
-    db_session: AsyncSession, 
-    test_aquarium: Aquarium, 
-    test_parameters: list
-):
-    """Аквариум с привязанными параметрами"""
-    for param in test_parameters:
-        aquarium_param = AquariumParameter(
-            aquarium_id=test_aquarium.id,
-            parameter_id=param.id
-        )
-        db_session.add(aquarium_param)
     await db_session.commit()
     return test_aquarium
 
 
 @pytest.fixture
-async def authenticated_client(client: AsyncClient, db_session: AsyncSession):
-    """Авторизованный клиент"""
-    # Создаем пользователя
-    user = User(
-        username="authuser",
-        password_hash=hash_password("authpass123"),
-        is_active=True
-    )
+async def authenticated_client(client, db_session):
+    user = User(username="authuser", password_hash=hash_password("authpass123"), is_active=True)
     db_session.add(user)
     await db_session.commit()
-    
     response = await client.post(
-        "/api/login",
-        data={"username": "authuser", "password": "authpass123"}
+        "/api/login", data={"username": "authuser", "password": "authpass123"}
     )
-    assert response.status_code == 200
+    assert response.status_code == 200, response.text
+    return client
+
+
+@pytest.fixture
+async def owner_client(client, test_user):
+    response = await client.post(
+        "/api/login", data={"username": test_user.username, "password": "testpass123"}
+    )
+    assert response.status_code == 200, response.text
     return client

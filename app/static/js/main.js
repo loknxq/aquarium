@@ -4,7 +4,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
 async function checkAuth() {
     try {
-        const response = await fetch('/api/user');
+        const response = await apiFetch('/api/user');
         if (response.ok) {
             const user = await response.json();
             if (window.location.pathname === '/' || window.location.pathname === '/login' || window.location.pathname === '/register') {
